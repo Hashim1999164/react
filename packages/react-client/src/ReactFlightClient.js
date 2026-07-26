@@ -1044,7 +1044,9 @@ function initializeDebugChunk(
         }
       }
     } catch (error) {
-      triggerErrorOnChunk(response, chunk, error);
+      // The chunk is the data chunk whose debug info failed to initialize.
+      // Its data is unaffected, so drop the entry rather than rejecting the
+      // chunk with an error that isn't the data's.
     } finally {
       isInitializingDebugInfo = prevIsInitializingDebugInfo;
     }
@@ -4075,7 +4077,8 @@ function initializeFakeStack(
     debugInfo.debugStack = createFakeJSXCallStackInDEV(response, stack, env);
   }
   const owner = debugInfo.owner;
-  if (owner != null) {
+  // The owner may have been degraded to a placeholder string by the server.
+  if (owner != null && typeof owner === 'object') {
     // Initialize any owners not yet initialized.
     initializeFakeStack(response, owner);
     if (owner.debugLocation === undefined && debugInfo.debugStack != null) {
@@ -4384,11 +4387,17 @@ function resolveIOInfo(
     isInitializingDebugInfo = prevIsInitializingDebugInfo;
   }
   if (chunk.status === INITIALIZED) {
-    initializeIOInfo(response, chunk.value);
+    // The model may have been degraded to a placeholder string when the
+    // server failed to serialize it. Then there is no entry to initialize.
+    if (typeof chunk.value === 'object' && chunk.value !== null) {
+      initializeIOInfo(response, chunk.value);
+    }
   } else {
     chunk.then(
       v => {
-        initializeIOInfo(response, v);
+        if (typeof v === 'object' && v !== null) {
+          initializeIOInfo(response, v);
+        }
       },
       e => {
         // Ignore debug info errors for now. Unnecessary noise.
@@ -4561,6 +4570,10 @@ function flushComponentPerformance(
     let startTime = 0;
     for (let i = 0; i < debugInfo.length; i++) {
       const info = debugInfo[i];
+      if (info === undefined) {
+        // An entry that failed to initialize.
+        continue;
+      }
       if (typeof info.time === 'number') {
         startTime = info.time;
       }
@@ -4576,6 +4589,9 @@ function flushComponentPerformance(
     }
     for (let i = debugInfo.length - 1; i >= 0; i--) {
       const info = debugInfo[i];
+      if (info === undefined) {
+        continue;
+      }
       if (typeof info.time === 'number') {
         if (info.time > parentEndTime) {
           parentEndTime = info.time;
@@ -4623,7 +4639,7 @@ function flushComponentPerformance(
     let endTimeIdx = -1;
     for (let i = debugInfo.length - 1; i >= 0; i--) {
       const info = debugInfo[i];
-      if (typeof info.time !== 'number') {
+      if (info === undefined || typeof info.time !== 'number') {
         continue;
       }
       if (componentEndTime === 0) {
@@ -4635,6 +4651,9 @@ function flushComponentPerformance(
         // Now that we know the start and end time, we can emit the entries between.
         for (let j = endTimeIdx - 1; j > i; j--) {
           const candidateInfo = debugInfo[j];
+          if (candidateInfo === undefined) {
+            continue;
+          }
           if (typeof candidateInfo.name === 'string') {
             if (componentEndTime > childrenEndTime) {
               childrenEndTime = componentEndTime;
@@ -4722,6 +4741,9 @@ function flushComponentPerformance(
         endTime = time; // If we don't find anything else the endTime is the start time.
         for (let j = debugInfo.length - 1; j > i; j--) {
           const candidateInfo = debugInfo[j];
+          if (candidateInfo === undefined) {
+            continue;
+          }
           if (typeof candidateInfo.name === 'string') {
             if (componentEndTime > childrenEndTime) {
               childrenEndTime = componentEndTime;

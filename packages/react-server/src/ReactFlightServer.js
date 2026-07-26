@@ -5379,6 +5379,71 @@ function renderDebugModel(
   return 'unknown type ' + typeof value;
 }
 
+// Set while retrying a debug model whose first stringify pass threw.
+let probeDebugModel = false;
+
+function rollbackDebugReferences(request: Request, preSize: number): void {
+  // References registered by the failed pass describe paths into JSON that
+  // was never written. On the retry they would serialize as references into
+  // the very row being written.
+  const writtenDebugObjects = request.writtenDebugObjects;
+  if (writtenDebugObjects.size > preSize) {
+    const staleKeys: Array<mixed> = [];
+    let i = 0;
+    writtenDebugObjects.forEach((ref, key) => {
+      if (i++ >= preSize) {
+        staleKeys.push(key);
+      }
+    });
+    for (let j = 0; j < staleKeys.length; j++) {
+      writtenDebugObjects.delete(staleKeys[j] as any);
+    }
+  }
+}
+
+function makeDebugModelSafeForStringify(model: ReactJSONValue): ReactJSONValue {
+  // JSON.stringify probes each object property's toJSON before the replacer
+  // can substitute it, so a value whose property access throws (like our
+  // own ClientReference proxies) unwinds the whole stringify. Replace just
+  // those values. Nested objects pass through the replacer again, so one
+  // level at a time covers the whole tree.
+  if (typeof model !== 'object' || model === null) {
+    return model;
+  }
+  const object: {[string]: mixed} = model as any;
+  const keys = Object.keys(object);
+  let safeCopy: null | {[string]: mixed} = null;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    let value;
+    try {
+      value = object[key];
+      if (
+        (typeof value === 'object' && value !== null) ||
+        typeof value === 'function'
+      ) {
+        // The same probe JSON.stringify runs.
+        // eslint-disable-next-line ft-flow/no-unused-expressions
+        (value as any).toJSON;
+      }
+    } catch (x) {
+      value =
+        'Unknown Value: React could not send it from the server.\n' + x.message;
+      if (safeCopy === null) {
+        // The keys before this one all probed safely.
+        safeCopy = (isArray(model) ? model.slice(0, i) : {}) as any;
+        for (let j = 0; j < i; j++) {
+          safeCopy[keys[j]] = object[keys[j]];
+        }
+      }
+    }
+    if (safeCopy !== null) {
+      safeCopy[key] = value;
+    }
+  }
+  return safeCopy === null ? model : (safeCopy as any);
+}
+
 function serializeDebugModel(
   request: Request,
   objectLimit: number,
@@ -5397,13 +5462,16 @@ function serializeDebugModel(
       // By-pass toJSON and use the original value.
       // $FlowFixMe[incompatible-use]
       const originalValue = this[parentPropertyName];
-      return renderDebugModel(
+      const rendered = renderDebugModel(
         request,
         counter,
         this,
         parentPropertyName,
         originalValue,
       );
+      return probeDebugModel
+        ? makeDebugModelSafeForStringify(rendered)
+        : rendered;
     } catch (x) {
       return (
         'Unknown Value: React could not send it from the server.\n' + x.message
@@ -5413,15 +5481,30 @@ function serializeDebugModel(
 
   const prevNoOutline = debugNoOutline;
   debugNoOutline = model;
+  const preSize = request.writtenDebugObjects.size;
+  const preObjectLimit = counter.objectLimit;
   try {
     // $FlowFixMe[incompatible-cast] stringify can return null
     // $FlowFixMe[incompatible-type]
     return stringify(model, replacer) as string;
   } catch (x) {
-    // $FlowFixMe[incompatible-cast] stringify can return null
-    return stringify(
-      'Unknown Value: React could not send it from the server.\n' + x.message,
-    ) as string;
+    // Retry with the values that can't even be probed replaced, so the
+    // model keeps its shape instead of degrading to a string.
+    rollbackDebugReferences(request, preSize);
+    counter.objectLimit = preObjectLimit;
+    probeDebugModel = true;
+    try {
+      // $FlowFixMe[incompatible-cast] stringify can return null
+      // $FlowFixMe[incompatible-type]
+      return stringify(model, replacer) as string;
+    } catch (x2) {
+      // $FlowFixMe[incompatible-cast] stringify can return null
+      return stringify(
+        'Unknown Value: React could not send it from the server.\n' + x.message,
+      ) as string;
+    } finally {
+      probeDebugModel = false;
+    }
   } finally {
     debugNoOutline = prevNoOutline;
   }
@@ -5457,13 +5540,16 @@ function emitOutlinedDebugModelChunk(
       // By-pass toJSON and use the original value.
       // $FlowFixMe[incompatible-use]
       const originalValue = this[parentPropertyName];
-      return renderDebugModel(
+      const rendered = renderDebugModel(
         request,
         counter,
         this,
         parentPropertyName,
         originalValue,
       );
+      return probeDebugModel
+        ? makeDebugModelSafeForStringify(rendered)
+        : rendered;
     } catch (x) {
       return (
         'Unknown Value: React could not send it from the server.\n' + x.message
@@ -5478,14 +5564,31 @@ function emitOutlinedDebugModelChunk(
     request.writtenDebugObjects.set(model, serializeByValueID(id));
   }
   let json: string;
+  const preSize = request.writtenDebugObjects.size;
+  const preObjectLimit = counter.objectLimit;
   try {
     // $FlowFixMe[incompatible-type] stringify can return null
     json = stringify(model, replacer) as string;
   } catch (x) {
-    // $FlowFixMe[incompatible-type] stringify can return null
-    json = stringify(
-      'Unknown Value: React could not send it from the server.\n' + x.message,
-    ) as string;
+    // Retry with the values that can't even be probed replaced, so the
+    // model keeps its shape. In particular, references to this row assume
+    // an outlined model never changes type.
+    rollbackDebugReferences(request, preSize);
+    counter.objectLimit = preObjectLimit;
+    // The first pass consumed the root marker when it visited the root.
+    debugModelRoot = model;
+    probeDebugModel = true;
+    try {
+      // $FlowFixMe[incompatible-type] stringify can return null
+      json = stringify(model, replacer) as string;
+    } catch (x2) {
+      // $FlowFixMe[incompatible-type] stringify can return null
+      json = stringify(
+        'Unknown Value: React could not send it from the server.\n' + x.message,
+      ) as string;
+    } finally {
+      probeDebugModel = false;
+    }
   } finally {
     debugModelRoot = prevModelRoot;
   }
